@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+*.log
+.DS_Store
+
+# Los archivos de cada negocio son suyos, no del repositorio.
+public/media/*
+public/recursos/*
+!public/media/README.md
+!public/recursos/README.md
