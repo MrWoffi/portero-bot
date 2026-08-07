@@ -6,9 +6,9 @@ import { withRetry } from '../utils/retry.js';
 
 const API_BASE = 'https://graph.instagram.com/v21.0';
 
-// El estado de follow se consulta mientras el lead espera respuesta, asi que
+// La ficha del lead se consulta mientras el lead espera respuesta, asi que
 // nunca puede costar mas de lo que tarda una burbuja en salir.
-const FOLLOW_LOOKUP_TIMEOUT_MS = 2000;
+const LEAD_LOOKUP_TIMEOUT_MS = 2000;
 
 export async function sendTextDM(
   recipientId: string,
@@ -208,31 +208,76 @@ export async function getUserProfile(userId: string): Promise<InstagramUserProfi
   );
 }
 
-// Devuelve null, no false, cuando el dato no se pudo obtener: la API puede no
-// exponer el campo en esta version y un false inventado dejaria al lead sin su
+// Lo que se sabe del lead por boca de Meta. Los DM de Instagram NO traen el
+// handle — solo llega en el webhook del comentario — asi que todo lead que
+// escriba directo al DM se quedaba sin el, y los avisos salian con el numero de
+// IGSID pidiendo "abre el DM en Instagram", que es justo lo que ese numero no
+// permite hacer. Se pide en la MISMA consulta que ya se hacia por el follow: un
+// campo mas en la lista no cuesta ninguna peticion extra.
+export interface LeadSnapshot {
+  sigue_cuenta: boolean | null;
+  username: string | null;
+}
+
+// Si esta version de la API no expone `username` para esta cuenta, Meta rechaza
+// la peticion ENTERA y con ella se iria tambien el estado de follow, que hoy si
+// funciona. Al primer rechazo de ese campo se deja de pedir por lo que queda de
+// proceso: se pierde el handle, nunca el gate. Se vuelve a intentar al reiniciar.
+let pedirUsername = true;
+
+function rechazoDelCampoUsername(body: string): boolean {
+  return /username/i.test(body) && /nonexisting field|\(#100\)|invalid field/i.test(body);
+}
+
+export const __test = {
+  reiniciarCamposPedidos: (): void => {
+    pedirUsername = true;
+  },
+  pideUsername: (): boolean => pedirUsername,
+};
+
+// Devuelve null, no false ni '', cuando el dato no se pudo obtener: la API puede
+// no exponer el campo en esta version y un false inventado dejaria al lead sin su
 // recurso para siempre. Quien llama trata null como "no se sabe" y entrega.
-export async function getFollowStatus(userId: string): Promise<boolean | null> {
+export async function getLeadSnapshot(userId: string): Promise<LeadSnapshot> {
   const env = getEnv();
+  const sinDatos: LeadSnapshot = { sigue_cuenta: null, username: null };
 
   try {
+    const campos = pedirUsername ? 'is_user_follow_business,username' : 'is_user_follow_business';
     const response = await fetch(
-      `${API_BASE}/${userId}?fields=is_user_follow_business`,
+      `${API_BASE}/${userId}?fields=${campos}`,
       {
         headers: { Authorization: `Bearer ${env.INSTAGRAM_PAGE_ACCESS_TOKEN}` },
-        signal: AbortSignal.timeout(FOLLOW_LOOKUP_TIMEOUT_MS),
+        signal: AbortSignal.timeout(LEAD_LOOKUP_TIMEOUT_MS),
       },
     );
     if (!response.ok) {
       const body = await response.text();
-      logger.warn({ userId, status: response.status, body }, 'Follow lookup failed');
-      return null;
+      if (pedirUsername && rechazoDelCampoUsername(body)) {
+        pedirUsername = false;
+        logger.error(
+          { userId, body },
+          'Meta rechazo el campo username. Se deja de pedir: los avisos vuelven a ' +
+            'salir con el IGSID pelado, pero el gate de follow sigue funcionando.',
+        );
+      }
+      logger.warn({ userId, status: response.status, body }, 'Lead lookup failed');
+      return sinDatos;
     }
     const data = (await response.json()) as InstagramUserProfile;
-    return typeof data.is_user_follow_business === 'boolean'
-      ? data.is_user_follow_business
-      : null;
+    const username = typeof data.username === 'string' ? data.username.trim() : '';
+    return {
+      sigue_cuenta:
+        typeof data.is_user_follow_business === 'boolean' ? data.is_user_follow_business : null,
+      username: username || null,
+    };
   } catch (err) {
-    logger.warn({ err, userId }, 'Follow lookup errored');
-    return null;
+    logger.warn({ err, userId }, 'Lead lookup errored');
+    return sinDatos;
   }
+}
+
+export async function getFollowStatus(userId: string): Promise<boolean | null> {
+  return (await getLeadSnapshot(userId)).sigue_cuenta;
 }

@@ -13,8 +13,9 @@ import {
   replyToComment,
   sendSenderAction,
   sendAudio,
-  getFollowStatus,
+  getLeadSnapshot,
 } from './services/instagram.service.js';
+import { autorizado } from './utils/admin-auth.js';
 
 // Load and validate env vars
 const env = loadEnv();
@@ -23,6 +24,10 @@ const env = loadEnv();
 loadKeywordRules();
 
 const app = express();
+
+// No hay razon para anunciar el framework: su presencia solo le ahorra trabajo
+// a quien busque exploits por version.
+app.disable('x-powered-by');
 
 // Parse JSON body and preserve raw body for signature verification
 app.use(
@@ -35,8 +40,16 @@ app.use(
 
 // Health endpoint
 app.get('/health', (_req: Request, res: Response) => {
+  // El modo va aqui a proposito. Sin N8N_WEBHOOK_URL el bot no se cae: atiende
+  // solo con las respuestas internas de keywords.json y tu automatizacion queda
+  // apagada sin que nada lo delate. Meta sigue recibiendo 200, los logs se ven
+  // limpios, y la unica pista es que no llega ni una ejecucion a n8n.
+  const puente = Boolean(env.N8N_WEBHOOK_URL);
   res.json({
     status: 'ok',
+    modo: puente ? 'puente-n8n' : 'interno',
+    n8n: puente ? 'configurado' : 'SIN CONFIGURAR — tu flujo no recibe nada',
+    webhook_firmado: Boolean(env.N8N_WEBHOOK_SECRET),
     uptime: process.uptime(),
     version: process.env.npm_package_version ?? '1.0.0',
   });
@@ -66,18 +79,11 @@ app.get('/privacy', (_req: Request, res: Response) => {
   }
 });
 
-function isAuthorized(req: Request): boolean {
-  return req.headers['x-admin-key'] === env.ADMIN_API_KEY;
-}
-
 // Send endpoint — used by n8n (the brain) to reply to leads. Protected by ADMIN_API_KEY.
 // Pass comment_id to open the conversation with someone who only commented;
 // pass recipient_id to continue an existing DM thread.
 app.post('/send', (req: Request, res: Response) => {
-  if (!isAuthorized(req)) {
-    res.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
+  if (!autorizado(req, res)) return;
   const body = req.body as {
     recipient_id?: string;
     comment_id?: string;
@@ -118,10 +124,7 @@ app.post('/send', (req: Request, res: Response) => {
 
 // Public reply under a comment — the "check your DMs" nudge.
 app.post('/comment-reply', (req: Request, res: Response) => {
-  if (!isAuthorized(req)) {
-    res.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
+  if (!autorizado(req, res)) return;
   const body = req.body as { comment_id?: string; text?: string };
   const commentId = String(body?.comment_id ?? '').trim();
   const text = String(body?.text ?? '').trim();
@@ -140,17 +143,14 @@ app.post('/comment-reply', (req: Request, res: Response) => {
 // Follow status of a lead. The webhook already carries it, so this exists to
 // check by hand whether Meta really returns the field for this account.
 app.get('/profile/:id', (req: Request, res: Response) => {
-  if (!isAuthorized(req)) {
-    res.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
+  if (!autorizado(req, res)) return;
   const id = String(req.params.id ?? '').trim();
   if (!id) {
     res.status(400).json({ error: 'id is required' });
     return;
   }
-  getFollowStatus(id)
-    .then((sigue_cuenta) => res.status(200).json({ id, sigue_cuenta }))
+  getLeadSnapshot(id)
+    .then((ficha) => res.status(200).json({ id, ...ficha }))
     .catch((err) => {
       logger.error({ err }, 'profile endpoint failed');
       res.status(500).json({ error: 'profile lookup failed' });
@@ -159,10 +159,7 @@ app.get('/profile/:id', (req: Request, res: Response) => {
 
 // Typing indicator / read receipt.
 app.post('/sender-action', (req: Request, res: Response) => {
-  if (!isAuthorized(req)) {
-    res.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
+  if (!autorizado(req, res)) return;
   const body = req.body as { recipient_id?: string; action?: string };
   const recipientId = String(body?.recipient_id ?? '').trim();
   const action = String(body?.action ?? 'typing_on').trim();
@@ -186,10 +183,34 @@ app.post('/sender-action', (req: Request, res: Response) => {
 app.use('/webhook', webhookRouter);
 
 // Initialize database and start server
+// En modo puente la base no participa: el estado de cada lead vive en las
+// tablas de n8n y ningun camino del bot escribe aqui. Un Postgres caido tumbaba
+// el arranque entero y dejaba tu flujo sin recibir un solo mensaje, por una
+// dependencia que en ese modo no se usa. Se avisa y se sigue.
 initDb()
+  .catch((err) => {
+    if (!env.N8N_WEBHOOK_URL) throw err;
+    logger.warn(
+      { err },
+      'La base de datos no respondio. En modo puente no se usa, asi que el bot ' +
+        'arranca igual: los leads los guarda n8n en sus tablas.',
+    );
+  })
   .then(() => {
     app.listen(env.PORT, '0.0.0.0', () => {
       logger.info({ port: env.PORT, env: env.NODE_ENV }, 'portero-bot iniciado');
+      if (env.N8N_WEBHOOK_URL) {
+        logger.info(
+          { firmado: Boolean(env.N8N_WEBHOOK_SECRET) },
+          'Modo puente: los eventos de Meta se reenvian a n8n',
+        );
+      } else {
+        logger.error(
+          'N8N_WEBHOOK_URL no esta configurada. El bot atiende SOLO con las respuestas ' +
+            'internas y tu flujo de n8n no va a recibir un solo evento. Nada mas en el ' +
+            'sistema avisa de esto: Meta recibe 200 y /health decia ok.',
+        );
+      }
     });
   })
   .catch((err) => {

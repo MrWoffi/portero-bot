@@ -11,7 +11,19 @@ const envSchema = z.object({
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
   ADMIN_API_KEY: z.string().min(1),
   DATABASE_URL: z.string().min(1),
+  RESEND_API_KEY: z.string().min(1).optional(),
+  EMAIL_FROM: z.string().default('InstaBot <noreply@example.com>'),
+  WELCOME_EMAIL_TEMPLATE: z.string().default('bienvenido.html'),
   N8N_WEBHOOK_URL: z.string().url().optional(),
+  // Secreto compartido con el webhook de n8n. La ruta del webhook es larga y
+  // aleatoria, pero viaja en cada peticion y no es una credencial: quien la
+  // consiga puede disparar el embudo con un cuerpo falsificado y hacer que el
+  // bot le escriba a quien quiera. Con este secreto, n8n rechaza cualquier
+  // cuerpo que no venga de este bot.
+  // Es opcional a proposito: primero se despliega el bot mandando la cabecera
+  // (n8n la ignora mientras no tenga la autenticacion puesta) y DESPUES se
+  // activa en n8n. Al reves deja el embudo mudo.
+  N8N_WEBHOOK_SECRET: z.string().min(16).optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;
